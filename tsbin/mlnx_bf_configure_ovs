@@ -395,6 +395,22 @@ if [ "X${CREATE_OVS_BRIDGES}" != "Xyes" ]; then
     exit $RC
 fi
 
+ovsbr_number=`$vsctl list-br | wc -l`
+if [ $ovsbr_number -gt 0 ]; then
+	if is_ovs_config_valid; then
+		debug "OVS bridges already exist. Skipping OVS bridges creation."
+		if ($vsctl get Open_vSwitch . Other_config 2> /dev/null | grep -q 'hw-offload="true"') || [ "$need_restart" == true ]; then
+			ovs_restart
+		fi
+		reapply_udev_settings
+		exit $RC
+	else
+		info "Removing OVS bridges and creating new ones."
+		ovs_remove_bridges
+		ovsbr_number=0
+	fi
+fi
+
 OVS_BR_PORTS_TIMEOUT=${OVS_BR_PORTS_TIMEOUT:-60}
 
 # Phase 1: Wait for all port netdevs across all bridges in parallel.
@@ -539,11 +555,8 @@ if [ "X${OVS_HW_OFFLOAD}" == "Xyes" ]; then
 	fi
 fi
 
-ovsbr_number=`$vsctl list-br | wc -l`
-if [ $ovsbr_number -gt 0 ]; then
-	if ($vsctl get Open_vSwitch . Other_config 2> /dev/null | grep -q 'hw-offload="true"') || [ "$need_restart" == true ]; then
-		ovs_restart
-	fi
+if [ $need_restart == true ];then
+	ovs_restart
 fi
 
 reapply_udev_settings
