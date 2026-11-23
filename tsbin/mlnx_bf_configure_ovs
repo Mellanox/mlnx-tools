@@ -89,11 +89,10 @@ if [ -f /etc/mellanox/mlnx-ovs.conf ]; then
 	. /etc/mellanox/mlnx-ovs.conf
 fi
 
-OVS_CONF_SAVED=0
-OVS_CONF_RESTORE=${OVS_CONF_RESTORE:-"yes"}
+# Configure hugepages
+config_hugepages
 
 num_of_devs_switchdev=0
-# Set eswitch mode to switchdev for all devices
 # Rank each BDF by PCI device ID before sorting (0=NIC, 1=BlueField)
 # so all NIC (e.g. ASTRA CX-9) links are configured before the
 # BlueField devices. Within each group the order is unchanged:
