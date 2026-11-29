@@ -40,7 +40,9 @@ OVS_TIMEOUT=${OVS_TIMEOUT:-30}
 SKIP_OVS_CONFIG_VALIDATION=${SKIP_OVS_CONFIG_VALIDATION:-"yes"}
 
 ovs_service=""
-if [ -e /etc/init.d/openvswitch-switch ]; then
+if [ -e /run/openrc/softlevel ]; then
+	ovs_service="ovs-vswitchd"
+elif [ -e /etc/init.d/openvswitch-switch ]; then
 	ovs_service="openvswitch-switch.service"
 elif [ -e /usr/lib/systemd/system/openvswitch.service ]; then
 	ovs_service="openvswitch.service"
@@ -48,7 +50,12 @@ else
 	ovs_service=`systemctl list-unit-files 2> /dev/null | grep -E "openvswitch.service|openvswitch-switch.service" | awk '{print $1}'`
 fi
 
-if ! (systemctl is-enabled $ovs_service 2> /dev/null | grep -wq enabled); then
+if [ -e /run/openrc/softlevel ]; then
+	rc-update show | grep -qw $ovs_service
+else
+	systemctl is-enabled $ovs_service 2> /dev/null | grep -wq enabled
+fi
+if [ $? -ne 0 ]; then
 	# OVS service is not enabled
 	info "$ovs_service is not enabled. Exiting..."
 	exit 0
@@ -65,7 +72,12 @@ while [ ! -f /run/mlnx_bf_configure_sync ]; do
 	sleep 1
 done
 
-ovs_restart_cmd="systemctl restart $ovs_service"
+if [ -e /run/openrc/softlevel ]; then
+	# Without --nodeps, OpenRC waits for the service that this runs in
+	ovs_restart_cmd="rc-service --nodeps $ovs_service restart"
+else
+	ovs_restart_cmd="systemctl restart $ovs_service"
+fi
 
 need_restart=false
 

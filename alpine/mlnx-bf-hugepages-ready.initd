@@ -1,0 +1,9 @@
+#!/sbin/openrc-run
+
+description="DOCA hugepage configuration applied"
+
+start() {
+	ebegin "Applying DOCA hugepage configuration"
+	/usr/sbin/mlnx-bf-hugepages
+	eend "${?}"
+}
