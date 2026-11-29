@@ -1,0 +1,41 @@
+# Maintainer: NVIDIA <networking-support@nvidia.com>
+pkgname=mlnx-tools
+pkgver=26.01.18
+pkgrel=0
+pkgdesc="Mellanox userland tools and scripts"
+url="https://github.com/Mellanox/mlnx-tools"
+arch="noarch"
+license="GPL-2.0-only OR Linux-OpenIB"
+depends="bash ethtool grep iproute2 iproute2-rdma kmod logger lscpu pciutils
+	procps-ng py3-anytree py3-distro py3-termcolor python3"
+install="$pkgname.post-install $pkgname.pre-deinstall"
+subpackages="$pkgname-doc"
+options="!check" # no tests
+builddir="$startdir/.."
+
+package() {
+	make DESTDIR="$pkgdir" UDEV_DIR=/usr/lib/udev SBIN_TDIR=/usr/sbin \
+		install
+
+	# The scripts assume that /sbin and /lib are /usr/sbin and /usr/lib
+	sed -i -e 's:/sbin/mlnx_bf_configure\.env:/usr&:' \
+		-e 's:/lib/udev/:/usr&:' "$pkgdir"/usr/sbin/mlnx_bf_configure*
+
+	# The OpenRC script at /etc/init.d/openibd has no force-* commands
+	sed -i -e 's:/etc/init\.d/openibd:/usr/share/mlnx_ofed/openibd:' \
+		"$pkgdir"/usr/sbin/mlnxofedctl
+
+	rm -r "$pkgdir"/usr/lib/systemd
+	install -D -m 0755 "$startdir"/mlnx_bf_configure_ovs.initd \
+		"$pkgdir"/etc/init.d/mlnx_bf_configure_ovs
+	install -m 0755 "$startdir"/mlnx-bf-hugepages-ready.initd \
+		"$pkgdir"/etc/init.d/mlnx-bf-hugepages-ready
+
+	# As with the systemd drop-in, OVS starts after the hugepages are set
+	install -d "$pkgdir"/etc/rc.conf.d
+	echo 'rc_ovs_vswitchd_want="mlnx-bf-hugepages-ready"' \
+		> "$pkgdir"/etc/rc.conf.d/$pkgname.conf
+
+	install -D -m 0644 -t "$pkgdir"/usr/share/doc/$pkgname doc/*
+	install -D -m 0644 -t "$pkgdir"/usr/share/licenses/$pkgname LICENSE
+}

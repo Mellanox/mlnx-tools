@@ -1,0 +1,14 @@
+#!/sbin/openrc-run
+
+description="BlueField OVS bridge configuration"
+
+depend() {
+	need openibd
+	want ovs-vswitchd
+}
+
+start() {
+	ebegin "Configuring BlueField OVS bridges"
+	timeout 600 /usr/sbin/mlnx_bf_configure_ovs
+	eend "${?}"
+}

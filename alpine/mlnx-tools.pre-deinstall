@@ -1,0 +1,11 @@
+#!/bin/sh
+
+set -e
+
+main() {
+	command -v rc-update >/dev/null || return 0
+
+	rc-update del mlnx_bf_configure_ovs default >/dev/null 2>&1 || :
+}
+
+main
