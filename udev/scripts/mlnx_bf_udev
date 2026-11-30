@@ -39,16 +39,36 @@ if [ ! -n "$i" ] || [ ! -d /sys/class/net/$i ]; then
 	exit 0
 fi
 
-# Set combined channels: 4 for uplink PFs and ASTRA ports, 2 for others
-case "$i" in
-	p[0-9]|p[0-9][0-9]|A*|B*)
+# Set combined channels. Uplinks carry the non-offloaded datapath and get 4.
+# Function (PF/VF/SF) representors get 1: each channel holds an RX page pool
+# that is retained while the queue is idle, which at VF scale costs GiBs of
+# Arm memory for queues that only ever see exception traffic.
+#
+# An eswitch port exposes phys_port_name, with the netdev name prefix (B21,
+# A13, ...) stripped: uplink representors report p<n> while function
+# representors report c<n>pf<n>, pf<n>vf<n> or pf<n>sf<n>. Prefer that over
+# the netdev name, which encodes the NIC index and so cannot be matched with
+# a fixed-width glob. Non-eswitch netdevs have no phys_port_name, so fall
+# back to the name: uplink PFs in legacy mode still need 4 channels, and the
+# A*/B* leftovers are representors seen before the attribute is readable.
+phys_port_name=$(cat /sys/class/net/$i/phys_port_name 2> /dev/null)
+
+if [[ "$phys_port_name" =~ ^p[0-9]+$ ]] ||
+   [[ "$i" =~ ^p[0-9]+$ ]] || [[ "$i" =~ ^A[0-9]+p[0-9]+$ ]]; then
 	ethtool -L $i combined 4
-	;;
-	*)
-	ethtool -L $i combined 2
-	ethtool -G $i rx 256
-	;;
-esac
+elif [ -n "$phys_port_name" ]; then
+	ethtool -L $i combined 1
+else
+	case "$i" in
+		A*|B*)
+		ethtool -L $i combined 1
+		;;
+		*)
+		ethtool -L $i combined 2
+		ethtool -G $i rx 256
+		;;
+	esac
+fi
 
 # Bring up only renamed devices
 case "$i" in
