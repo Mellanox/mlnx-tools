@@ -379,8 +379,11 @@ if (is_smartnic_mode "$ctrl_dev"); then
 				cx9_dev="${dev%:*}"
 				CX9_DEV_LAST_ECPF[$cx9_dev]="$dev"
 			fi
-			if echo "$dev_id" | grep -qE "0xa2df"; then
-				# BF4 device — track for esw_multiport (SD or ASTRA N-S).
+			if echo "$dev_id" | grep -qE "$BLUEFIELD_DEVICES"; then
+				# BlueField device — track for esw_multiport (SD, ASTRA N-S,
+				# or an earlier generation where the multi-port eswitch was
+				# requested through ENABLE_ESWITCH_MULTIPORT).
+				# CX-9 stays out of this path and is handled separately.
 				# Last one wins, as before.
 				esw_multiport_device="$dev"
 				# On a Socket Direct group the eswitch manager is the group
@@ -408,12 +411,13 @@ if (is_smartnic_mode "$ctrl_dev"); then
 	# before the multi-port eswitch LAG is configured (required for ASTRA).
 	#
 	# In ASTRA mode, esw_multiport must be set on:
-	# 1. The BF4 device (0xa2df) — for N-S multi-port eswitch (SD or Lupine dual-link)
+	# 1. The BlueField device ($BLUEFIELD_DEVICES) — for N-S multi-port
+	#    eswitch (SD, Lupine dual-link, or an explicit request on BF3)
 	# 2. The last ECPF of EVERY CX-9 SuperNIC (0x1025) — for E-W multi-plane LAG,
 	#    only when LAG_RESOURCE_ALLOCATION is PRE_ALLOCATION(1)
 	# Both coexist on Grace in ASTRA configurations.
 
-	# BF4 (N-S) esw_multiport.
+	# BlueField (N-S) esw_multiport.
 	#
 	# On a Socket Direct group the eswitch manager is the group primary, so
 	# target it rather than whichever BF4 device the loop happened to see
@@ -428,7 +432,7 @@ if (is_smartnic_mode "$ctrl_dev"); then
 	fi
 	if [ -n "$esw_multiport_device" ]; then
 		if [ "X${ENABLE_ESWITCH_MULTIPORT}" == "Xyes" ]; then
-			info "Enabling ESW Multiport on BF4 device $esw_multiport_device"
+			info "Enabling ESW Multiport on BlueField device $esw_multiport_device"
 			set_dev_param ${esw_multiport_device} esw_multiport 1 "ESW Multiport:"
 			esw_multiport_enabled=$?
 		else
