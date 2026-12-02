@@ -36,6 +36,78 @@ fi
 
 . /sbin/mlnx_bf_configure.env
 
+# Parallelizing legacy -> switchdev mode requires kernel version >= 6.17
+# due to global devlink locks being removed. Validate support of this
+# functionality by querying kernel version.
+supports_parallel_switchdev()
+{
+	local kver major minor
+
+	kver=$(uname -r)
+	major=${kver%%.*}
+	minor=${kver#*.}
+	minor=${minor%%[!0-9]*}
+
+	# Anything we cannot parse as <major>.<minor> falls back to the
+	# sequential path.
+	if ! [[ "$major" =~ ^[0-9]+$ ]] || ! [[ "$minor" =~ ^[0-9]+$ ]]; then
+		return 1
+	fi
+	if [ "$major" -gt 6 ]; then
+		return 0
+	fi
+	if [ "$major" -eq 6 ] && [ "$minor" -ge 17 ]; then
+		return 0
+	fi
+	return 1
+}
+
+# Decide whether the legacy -> switchdev transitions run in parallel.
+# Controlled by PARALLEL_SWITCHDEV_ENABLE (default "no"), case insensitive:
+#   yes|1   - parallelize only if the kernel supports it
+#   no|0    - always serialize, even on a supported kernel (default)
+#   force   - always parallelize, even if the kernel looks unsupported
+# Unrecognized values fall back to kernel version detection.
+#
+# Socket Direct always serializes regardless of this setting: the driver
+# requires the SD primary to reach the new mode before its secondary, and a
+# parallel fan-out gives no ordering guarantee between the two.
+parallel_switchdev_enabled()
+{
+	local mode="${PARALLEL_SWITCHDEV_ENABLE^^}"
+	local d
+
+	for d in "$@"; do
+		if (is_sd_primary "$d"); then
+			info "Socket Direct group detected ($d): switchdev transitions will run sequentially to keep primary before secondary"
+			return 1
+		fi
+	done
+
+	case "${mode}" in
+		FORCE)
+			info "PARALLEL_SWITCHDEV_ENABLE=${mode}: parallelizing switchdev transitions regardless of kernel $(uname -r)"
+			return 0
+			;;
+		NO|0)
+			info "PARALLEL_SWITCHDEV_ENABLE=${mode}: switchdev transitions will run sequentially"
+			return 1
+			;;
+		YES|1)
+			;;
+		*)
+			error "Unrecognized PARALLEL_SWITCHDEV_ENABLE value '${mode}'. Falling back to kernel version detection."
+			;;
+	esac
+
+	if (supports_parallel_switchdev); then
+		return 0
+	fi
+
+	info "Kernel $(uname -r) predates 6.17: switchdev transitions will run sequentially"
+	return 1
+}
+
 ### MAIN ###
 # Source config file early to pick up FORCE_DPU_CONFIGURE before the host_en check.
 if [ -f /etc/mellanox/mlnx-bf.conf ]; then
@@ -88,6 +160,7 @@ SNAP_DMA_SF=${SNAP_DMA_SF:-"auto"}
 SNAP_DMA_SF_NUM=${SNAP_DMA_SF_NUM:-8000}
 SNAP_DMA_SF_MAC=${SNAP_DMA_SF_MAC:-""}
 SNAP_EMU_MNG_MANAGERS_FILE=${SNAP_EMU_MNG_MANAGERS_FILE:-"/run/mellanox/snap_emulation_managers"}
+PARALLEL_SWITCHDEV_ENABLE=${PARALLEL_SWITCHDEV_ENABLE:-"no"}
 MLXCONFIG_DEBUG_LOG=${MLXCONFIG_DEBUG_LOG:-"/tmp/mlxconfig_debug.log"}
 SWITCHDEV_DEVICES_LIST=()
 
@@ -150,6 +223,11 @@ declare -A CX9_DEV_LAST_ECPF  # key=PCI domain:bus (physical CX-9), value=last E
 # Set eswitch mode to switchdev for all devices
 if (is_smartnic_mode "$ctrl_dev"); then
 	stop_ipsec_services
+
+	# Phase 1 (sequential): pre-transition per-device setup; collect candidates
+	# for the switchdev transition in Phase 2.
+	ELIGIBLE_DEVS=()
+	TO_SWITCHDEV_DEVS=()
 	# Rank each BDF by PCI device ID before sorting (0=NIC, 1=BlueField)
 	# so all NIC (e.g. ASTRA CX-9) links are configured before the
 	# BlueField devices. Within each group the order is unchanged:
@@ -175,6 +253,7 @@ if (is_smartnic_mode "$ctrl_dev"); then
 			info "Link type is IB for ${dev}. Skipping mode configuration."
 			continue
 		fi
+		ELIGIBLE_DEVS+=( "$dev" )
 
 		if is_dev_param_supported ${dev} lag_port_select_mode; then
 			if [ "X${LAG_HASH_MODE}" == "Xno" ]; then
@@ -233,10 +312,40 @@ if (is_smartnic_mode "$ctrl_dev"); then
 			if [ "X${LEGACY_METADATA_MATCH_MODE}" == "Xyes" ]; then
 				set_dev_param ${dev} vport_match_mode legacy
 			fi
-
-			set_eswitch_mode ${dev} switchdev
-			RC=$((RC+$?))
+			TO_SWITCHDEV_DEVS+=( "$dev" )
 		fi
+	done
+
+	# Phase 2: the legacy -> switchdev transition, which is the dominant cost
+	# of the original sequential loop. It is run in parallel when
+	# parallel_switchdev_enabled says so (PARALLEL_SWITCHDEV_ENABLE plus kernel
+	# version plus the Socket Direct check); otherwise it stays sequential.
+	if [ "${#TO_SWITCHDEV_DEVS[@]}" -gt 0 ]; then
+		if (parallel_switchdev_enabled "${TO_SWITCHDEV_DEVS[@]}"); then
+			info "Switching ${#TO_SWITCHDEV_DEVS[@]} device(s) to switchdev mode in parallel: ${TO_SWITCHDEV_DEVS[*]}"
+			SWITCHDEV_PIDS=()
+			for dev in "${TO_SWITCHDEV_DEVS[@]}"; do
+				(
+					set_eswitch_mode ${dev} switchdev
+				) &
+				SWITCHDEV_PIDS+=( $! )
+			done
+			for pid in "${SWITCHDEV_PIDS[@]}"; do
+				wait "$pid"
+				RC=$((RC+$?))
+			done
+		else
+			# Fallback path when parallel switchdev is unsupported or disabled
+			for dev in "${TO_SWITCHDEV_DEVS[@]}"; do
+				set_eswitch_mode ${dev} switchdev
+				RC=$((RC+$?))
+			done
+		fi
+	fi
+
+	# Phase 3 (sequential): post-transition per-device state (counters, lists,
+	# esw_multiport_device). Kept sequential because it mutates shared shell arrays.
+	for dev in "${ELIGIBLE_DEVS[@]}"; do
 		eswitch_mode=`get_eswitch_mode ${dev}`
 		if [ "${eswitch_mode}" == "switchdev" ]; then
 			num_of_devs_switchdev=$((num_of_devs_switchdev+1))
