@@ -41,7 +41,13 @@ SUBSYSTEM=="net", SUBSYSTEMS=="pci", ACTION=="add", TEST=="/etc/mlnx-release",  
 #   SF netdev:  parent PF BDF=0002:01:00.0  sfnum=0   →  enP2p1s0f0S0
 #   SF netdev:  parent PF BDF=0002:01:00.1  sfnum=42  →  enP2p1s0f1S42
 #
+# BF4 only: other BlueFields (e.g. BF3) keep the enp${bus}s${dev}f${func}s${sfnum}
+# name from 83-mlnx-sf-name.rules. The parent PCI device ID and sfnum are on
+# different parent devices, so mark the BF4 PCI parent first.
+SUBSYSTEM=="net", ACTION=="add", SUBSYSTEMS=="pci", \
+    ATTRS{vendor}=="0x15b3", ATTRS{device}=="0xa2df", ENV{MLNX_BF4_DEV}="1"
 SUBSYSTEM=="net", SUBSYSTEMS=="auxiliary", ACTION=="add", TEST=="/etc/mlnx-release", ATTRS{sfnum}!="", \
+    ENV{MLNX_BF4_DEV}=="1", \
     PROGRAM="/bin/sh -c 'a=$$(readlink -f /sys$devpath/device); set -- $$(basename $$(dirname $$a) | tr :. \" \"); printf enP%%dp%%ds%%df%%dS%%d 0x$$1 0x$$2 0x$$3 0x$$4 $$(cat $$a/sfnum)'", \
     NAME="%c"
 
