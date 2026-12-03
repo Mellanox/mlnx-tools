@@ -18,6 +18,10 @@ OVS_DROPIN := openvswitch-switch.service.d
 else
 OVS_DROPIN := openvswitch.service.d
 endif
+# ovs-vswitchd is named the same on every distribution, and it is the unit
+# that actually needs the hugepages, so its drop-in is installed
+# unconditionally alongside the wrapper's.
+VSWITCHD_DROPIN := ovs-vswitchd.service.d
 
 all:
 
@@ -30,6 +34,7 @@ install:
 	$(INSTALL) -d $(DESTDIR)$(PYTHON_DIR)
 	$(INSTALL) -d $(DESTDIR)$(SYSTEMD_DIR)
 	$(INSTALL) -d $(DESTDIR)$(SYSTEMD_DIR)/$(OVS_DROPIN)
+	$(INSTALL) -d $(DESTDIR)$(SYSTEMD_DIR)/$(VSWITCHD_DROPIN)
 
 	$(INSTALL) -m 0755 udev/* -t $(DESTDIR)$(UDEV_DIR)/
 	$(INSTALL) -m 0755 tsbin/* -t $(DESTDIR)$(SBIN_TDIR)/
@@ -40,4 +45,5 @@ install:
 	$(INSTALL) -m 0755 $(PYTHON_BIN) -t $(DESTDIR)$(BIN_DIR)/
 	$(INSTALL) -m 0644 systemd/*.service -t $(DESTDIR)$(SYSTEMD_DIR)/
 	$(INSTALL) -m 0644 systemd/$(OVS_DROPIN)/*.conf -t $(DESTDIR)$(SYSTEMD_DIR)/$(OVS_DROPIN)/
+	$(INSTALL) -m 0644 systemd/$(VSWITCHD_DROPIN)/*.conf -t $(DESTDIR)$(SYSTEMD_DIR)/$(VSWITCHD_DROPIN)/
 	mkdir -p $(DESTDIR)/etc/mellanox/hugepages.d/
