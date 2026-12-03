@@ -125,6 +125,7 @@ rm -rf %{buildroot}
 /usr/lib/systemd/system/mlnx-bf-hugepages-ready.service
 /usr/lib/systemd/system/mlnx_bf_configure_ovs.service
 /usr/lib/systemd/system/openvswitch.service.d/hugepages.conf
+/usr/lib/systemd/system/openvswitch-switch.service.d/hugepages.conf
 /usr/lib/systemd/system/ovs-vswitchd.service.d/hugepages.conf
 
 %post
