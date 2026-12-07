@@ -1,6 +1,24 @@
 [Unit]
 Description=DOCA hugepage configuration applied
 Documentation=man:doca-hugepages(8)
+# ovs-vswitchd and ovsdb-server both run with DefaultDependencies=no and
+# Before=network.target networking.service, i.e. before basic.target. A unit
+# ordered ahead of them must not carry the implicit After=basic.target that
+# default dependencies add, or the ordering closes a cycle through
+# basic.target -> sysinit.target -> cloud-init.service -> networking.service
+# -> ovs-vswitchd. systemd breaks such a cycle by deleting an arbitrary job,
+# which on Ubuntu dropped networking.service or ovs-vswitchd.service and left
+# the DPU without SSH.
+#
+# local-fs.target is the only real requirement: the script reads
+# /etc/mellanox/hugepages.conf and doca-hugepages writes to
+# /sys/kernel/mm/hugepages/*/nr_hugepages, and sysfs is mounted long before
+# this point. Conflicts=/Before=shutdown.target restore the orderly-shutdown
+# behaviour that DefaultDependencies=no removes.
+DefaultDependencies=no
+After=local-fs.target
+Before=shutdown.target
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
