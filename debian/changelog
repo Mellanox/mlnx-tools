@@ -1,3 +1,9 @@
+mlnx-tools (27.01.10) UNRELEASED; urgency=medium
+
+  * New release cycle.
+
+ -- Vladimir Sokolovsky <vlad@nvidia.com>  Mon, 07 Dec 2026 11:42:40 -0600
+
 mlnx-tools (26.01.18) UNRELEASED; urgency=medium
 
   * New release cycle.

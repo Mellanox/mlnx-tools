@@ -1,6 +1,6 @@
 # Maintainer: NVIDIA <networking-support@nvidia.com>
 pkgname=mlnx-tools
-pkgver=26.01.18
+pkgver=27.01.10
 pkgrel=0
 pkgdesc="Mellanox userland tools and scripts"
 url="https://github.com/Mellanox/mlnx-tools"
