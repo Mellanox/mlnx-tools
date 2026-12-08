@@ -664,9 +664,14 @@ create_snap_dma_sf()
 	# Find the auxiliary device for this SF
 	local aux_dev=""
 	local retries=0
+	local d
 	while [ -z "$aux_dev" ] && [ $retries -lt 20 ]; do
-		aux_dev=$(/bin/ls -d /sys/bus/pci/devices/${target_ecpf}/mlx5_core.sf.* 2>/dev/null | \
-			xargs -I{} sh -c 'cat {}/sfnum 2>/dev/null | grep -q "^${SNAP_DMA_SF_NUM}$" && basename {}' 2>/dev/null | head -1)
+		for d in /sys/bus/pci/devices/${target_ecpf}/mlx5_core.sf.*; do
+			if [ "$(cat "$d/sfnum" 2> /dev/null)" == "$SNAP_DMA_SF_NUM" ]; then
+				aux_dev=${d##*/}
+				break
+			fi
+		done
 		if [ -z "$aux_dev" ]; then
 			sleep 0.1
 			retries=$((retries+1))
