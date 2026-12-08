@@ -115,8 +115,23 @@ if [ -f /etc/mellanox/mlnx-bf.conf ]; then
 fi
 FORCE_DPU_CONFIGURE=${FORCE_DPU_CONFIGURE:-"no"}
 
+is_SecureBoot=0
+if (mokutil --sb-state 2>&1 | grep -q "SecureBoot enabled"); then
+	is_SecureBoot=1
+fi
+
 pci_id=$(lspci -nD -d 15b3: | grep -E "$BLUEFIELD_DEVICES" | cut -d ' ' -f 1 | head -1)
-host_en=$(mlxreg -d ${pci_id} --get --reg_name MMHI | grep host_en | awk '{print $NF}')
+
+# Secure Boot blocks direct PCI access. Use the fwctl device, which needs
+# no "mst start" (see mft_dev). Fall back to the MST device otherwise.
+if [ $is_SecureBoot -eq 1 ] && [ -z "$(get_fwctl_dev ${pci_id})" ]; then
+	mst_dev=`/bin/ls -1 /dev/mst/mt*_pciconf0 2> /dev/null`
+	if [ ! -n "${mst_dev}" ]; then
+		mst start > /dev/null 2>&1
+	fi
+fi
+
+host_en=$(mlxreg -d $(mft_dev ${pci_id}) --get --reg_name MMHI | grep host_en | awk '{print $NF}')
 
 decimal=$(( host_en ))
 is_power_of_two=$(( (decimal & (decimal - 1)) == 0 ))
@@ -129,18 +144,6 @@ if [[ $decimal != 0 && $is_power_of_two == 1 ]]; then
 			info "Detected Controller device. Exiting..."
 			exit 0
 		fi
-	fi
-fi
-
-is_SecureBoot=0
-if (mokutil --sb-state 2>&1 | grep -q "SecureBoot enabled"); then
-	is_SecureBoot=1
-fi
-
-if [ $is_SecureBoot -eq 1 ]; then
-	mst_dev=`/bin/ls -1 /dev/mst/mt*_pciconf0 2> /dev/null`
-	if [ ! -n "${mst_dev}" ]; then
-		mst start > /dev/null 2>&1
 	fi
 fi
 
@@ -194,7 +197,7 @@ ctrl_dev=$(lspci -nD -d 15b3: | grep -E "$BLUEFIELD_DEVICES" | cut -d ' ' -f 1 |
 num_of_supported_devs=$(lspci -nD -d 15b3: | grep -E "$SUPPORTED_DEVICES" | wc -l)
 
 start_time=$(awk '{print $1}' /proc/uptime)
-mft_cmd="$mftconfig -d $ctrl_dev -e q INTERNAL_CPU_MODEL"
+mft_cmd="$mftconfig -d $(mft_dev $ctrl_dev) -e q INTERNAL_CPU_MODEL"
 mft_output=$($mft_cmd 2>&1)
 if ! (echo "$mft_output" | grep -q 'E- The Device doesn.*t support INTERNAL_CPU_MODEL parameter'); then
 	while (echo "$mft_output" | grep -q "Failed to open"); do
@@ -206,7 +209,7 @@ if ! (echo "$mft_output" | grep -q 'E- The Device doesn.*t support INTERNAL_CPU_
 			exit 1
 		fi
 		sleep 1
-		mft_output=$($mftconfig -d $ctrl_dev -e q INTERNAL_CPU_MODEL 2>&1)
+		mft_output=$($mft_cmd 2>&1)
 	done
 else
 	info "Device $ctrl_dev does not support INTERNAL_CPU_MODEL parameter"
