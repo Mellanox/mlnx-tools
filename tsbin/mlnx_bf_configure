@@ -689,7 +689,7 @@ create_snap_dma_sf()
 	local sf_rep
 	sf_rep=$(mlnx-sf --action show --device $target_ecpf --json 2>/dev/null | \
 		python3 -c "import sys,json; data=json.load(sys.stdin); \
-		[print(sf.get('netdev','')) for sf in data if str(sf.get('sfnum',''))=='$SNAP_DMA_SF_NUM']" 2>/dev/null | head -1)
+		[print(sf.get('netdev','')) for sf in data.values() if str(sf.get('sfnum',''))=='$SNAP_DMA_SF_NUM']" 2>/dev/null | head -1)
 	if [ -n "$sf_rep" ]; then
 		ip link set $sf_rep up 2>/dev/null
 		info "SNAP DMA SF: representor $sf_rep set UP (not added to OVS bridge)"
