@@ -97,6 +97,13 @@ if [ ! -n "$vsctl" ]; then
 	exit 0
 fi
 
+# mlnx-bf.conf holds settings shared with mlnx_bf_configure that this
+# script also acts on (e.g. ENABLE_SD_MERGED_ESWITCH, SNAP_DMA_SF_NUM,
+# LOG_LEVEL), so both scripts must see the same values. mlnx-ovs.conf is
+# sourced last so that OVS-specific settings can override them.
+if [ -f /etc/mellanox/mlnx-bf.conf ]; then
+	. /etc/mellanox/mlnx-bf.conf
+fi
 if [ -f /etc/mellanox/mlnx-ovs.conf ]; then
 	. /etc/mellanox/mlnx-ovs.conf
 fi
