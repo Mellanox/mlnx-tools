@@ -681,40 +681,54 @@ create_snap_dma_sf()
 			sed 's/^\(..\)\(..\)\(..\)\(..\)\(..\).*$/02:\1:\2:\3:\4:\5/')
 	fi
 
-	info "Creating SNAP DMA SF (sfnum=$SNAP_DMA_SF_NUM, mac=$snap_dma_sf_mac) on $target_ecpf"
-
 	if ! (which mlnx-sf > /dev/null 2>&1); then
 		info "mlnx-sf not found, skipping SNAP DMA SF creation"
 		return 1
 	fi
 
-	# Workaround: the driver requires --controller when creating an SF on
-	# the 2nd PCI link ECPF. In SD mode the 2nd host uses controller 4;
-	# in non-SD it uses controller 3.
-	local ctrl_opt=""
-	if is_sd_mode ${target_ecpf}; then
-		ctrl_opt="--controller 4"
+	# On a re-run without a reboot the DMA SF already exists and
+	# "mlnx-sf --action create" fails on its sfnum. Reuse the existing SF so
+	# that the netdev and representor setup below still runs.
+	local aux_dev="" d
+	for d in /sys/bus/pci/devices/${target_ecpf}/mlx5_core.sf.*; do
+		if [ "$(cat "$d/sfnum" 2> /dev/null)" == "$SNAP_DMA_SF_NUM" ]; then
+			aux_dev=${d##*/}
+			break
+		fi
+	done
+
+	local reused=0
+	local out
+	if [ -n "$aux_dev" ]; then
+		reused=1
+		info "SNAP DMA SF: sfnum=$SNAP_DMA_SF_NUM already exists on $target_ecpf (auxiliary/${aux_dev}), reusing it"
 	else
-		ctrl_opt="--controller 3"
+		# Workaround: the driver requires --controller when creating an SF on
+		# the 2nd PCI link ECPF. In SD mode the 2nd host uses controller 4;
+		# in non-SD it uses controller 3.
+		local ctrl_opt=""
+		if is_sd_mode ${target_ecpf}; then
+			ctrl_opt="--controller 4"
+		else
+			ctrl_opt="--controller 3"
+		fi
+
+		info "Creating SNAP DMA SF (sfnum=$SNAP_DMA_SF_NUM, mac=$snap_dma_sf_mac) on $target_ecpf"
+		# Create SF with RoCE disabled
+		if ! out=$(mlnx-sf --action create --device $target_ecpf \
+				--sfnum $SNAP_DMA_SF_NUM \
+				--hwaddr $snap_dma_sf_mac \
+				$ctrl_opt \
+				--disable-roce 2>&1); then
+			error "SNAP DMA SF: failed to create sfnum=$SNAP_DMA_SF_NUM on $target_ecpf: $out"
+			return 1
+		fi
+		info "SNAP DMA SF: $out"
 	fi
 
-	# Create SF with RoCE disabled, no netdev
-	mlnx-sf --action create --device $target_ecpf \
-		--sfnum $SNAP_DMA_SF_NUM \
-		--hwaddr $snap_dma_sf_mac \
-		$ctrl_opt \
-		--disable-roce 2>/dev/null
-	local rc=$?
-	if [ $rc -ne 0 ]; then
-		debug "SNAP DMA SF on $target_ecpf sfnum=$SNAP_DMA_SF_NUM may already exist or failed (rc=$rc)"
-		return 1
-	fi
-
-	# Disable netdev on the SF (devlink param netdev_disable=true + reload)
-	# Find the auxiliary device for this SF
-	local aux_dev=""
+	# Disable netdev on the SF (devlink param enable_eth=false + reload).
+	# Wait for the auxiliary device of a newly created SF.
 	local retries=0
-	local d
 	while [ -z "$aux_dev" ] && [ $retries -lt 20 ]; do
 		for d in /sys/bus/pci/devices/${target_ecpf}/mlx5_core.sf.*; do
 			if [ "$(cat "$d/sfnum" 2> /dev/null)" == "$SNAP_DMA_SF_NUM" ]; then
@@ -731,7 +745,6 @@ create_snap_dma_sf()
 	# and its error reported, so that a failure is not hidden behind the
 	# final "Created" message.
 	local failed=""
-	local out
 	if [ -z "$aux_dev" ]; then
 		error "SNAP DMA SF: auxiliary device of sfnum=$SNAP_DMA_SF_NUM not found on $target_ecpf; netdev not disabled"
 		failed="netdev"
@@ -762,10 +775,14 @@ create_snap_dma_sf()
 
 	# The SF itself exists at this point and stays in place, so the return
 	# value is unchanged; only the summary reports the incomplete setup.
+	local action="Created"
+	if [ $reused -eq 1 ]; then
+		action="Reused"
+	fi
 	if [ -n "$failed" ]; then
-		error "Created SNAP DMA SF on $target_ecpf sfnum=$SNAP_DMA_SF_NUM mac=$snap_dma_sf_mac, but its setup is incomplete (failed:$(echo " $failed" | tr -s ' '))"
+		error "$action SNAP DMA SF on $target_ecpf sfnum=$SNAP_DMA_SF_NUM, but its setup is incomplete (failed:$(echo " $failed" | tr -s ' '))"
 	else
-		info "Created SNAP DMA SF on $target_ecpf sfnum=$SNAP_DMA_SF_NUM mac=$snap_dma_sf_mac"
+		info "$action SNAP DMA SF on $target_ecpf sfnum=$SNAP_DMA_SF_NUM mac=$snap_dma_sf_mac"
 	fi
 	return 0
 }
