@@ -551,31 +551,46 @@ create_snap_dma_sf()
 		return 1
 	fi
 
-	# Must have at least 2 switchdev ECPFs
-	if [ ${#SWITCHDEV_DEVICES_LIST[@]} -lt 2 ]; then
-		debug "SNAP DMA SF: fewer than 2 switchdev ECPFs, skipping"
+	# Only the BlueField ECPFs take part. SWITCHDEV_DEVICES_LIST also holds
+	# NIC ECPFs (e.g. the ASTRA CX-9 SuperNICs), which are sorted ahead of
+	# the BlueField ones and normally have no RDMA device of their own: left
+	# in, they would count as extra PCI links and could be picked as the
+	# target ECPF.
+	local bf_ecpfs=()
+	local dev
+	for dev in ${SWITCHDEV_DEVICES_LIST[@]}; do
+		if grep -qiE "$BLUEFIELD_DEVICES" /sys/bus/pci/devices/${dev}/device 2> /dev/null; then
+			bf_ecpfs+=( "$dev" )
+		else
+			debug "SNAP DMA SF: ignoring non-BlueField ECPF $dev"
+		fi
+	done
+
+	# Must have at least 2 switchdev BlueField ECPFs
+	if [ ${#bf_ecpfs[@]} -lt 2 ]; then
+		debug "SNAP DMA SF: fewer than 2 switchdev BlueField ECPFs, skipping"
 		return 1
 	fi
 
-	# The switchdev ECPFs must be spread across two PCI links (domain:bus)
+	# The BlueField ECPFs must be spread across two PCI links (domain:bus)
 	local links
-	links=$(for dev in ${SWITCHDEV_DEVICES_LIST[@]}; do echo $dev | cut -d: -f1-2; done | sort -u | wc -l)
+	links=$(for dev in ${bf_ecpfs[@]}; do echo $dev | cut -d: -f1-2; done | sort -u | wc -l)
 	if [ $links -lt 2 ]; then
-		debug "SNAP DMA SF: switchdev ECPFs are not spread across two PCI links, skipping"
+		debug "SNAP DMA SF: BlueField ECPFs are not spread across two PCI links, skipping"
 		return 1
 	fi
 
 	# --- Identify the target ECPF on the 2nd PCI link ---
-	# a. List all switchdev ECPFs (ASTRA/HW multiplane excluded upstream)
+	# a. List the switchdev BlueField ECPFs (bf_ecpfs; ASTRA CX-9 excluded)
 	# b. Find PCI link (domain:bus) of each ECPF
 	# c. Find RDMA device for each ECPF
 	# d. Eliminate ECPFs that have an RDMA device
 	# e. Eliminate ECPFs sharing the same PCI link as RDMA-bearing ECPFs
 	# f. Pick the first remaining ECPF
 	local links_with_rdma=""
-	local dev pci_link rdma_dev
+	local pci_link rdma_dev
 
-	for dev in ${SWITCHDEV_DEVICES_LIST[@]}; do
+	for dev in ${bf_ecpfs[@]}; do
 		pci_link=$(echo $dev | cut -d: -f1-2)
 		rdma_dev=$(/bin/ls /sys/bus/pci/devices/${dev}/infiniband/ 2>/dev/null | head -1)
 		if [ -n "$rdma_dev" ]; then
@@ -586,7 +601,7 @@ create_snap_dma_sf()
 
 	local target_ecpf=""
 	local on_rdma_link rdma_link
-	for dev in ${SWITCHDEV_DEVICES_LIST[@]}; do
+	for dev in ${bf_ecpfs[@]}; do
 		# Skip if this ECPF has an RDMA device
 		rdma_dev=$(/bin/ls /sys/bus/pci/devices/${dev}/infiniband/ 2>/dev/null | head -1)
 		if [ -n "$rdma_dev" ]; then
