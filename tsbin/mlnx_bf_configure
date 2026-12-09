@@ -727,12 +727,22 @@ create_snap_dma_sf()
 			retries=$((retries+1))
 		fi
 	done
-	if [ -n "$aux_dev" ]; then
-		devlink dev param set auxiliary/${aux_dev} name enable_eth value false cmode driverinit 2>/dev/null
-		devlink dev reload auxiliary/${aux_dev} 2>/dev/null
-		debug "SNAP DMA SF: disabled netdev on auxiliary/${aux_dev}"
+	# FR 5040591 requires the DMA SF to have no netdev. Each step is checked
+	# and its error reported, so that a failure is not hidden behind the
+	# final "Created" message.
+	local failed=""
+	local out
+	if [ -z "$aux_dev" ]; then
+		error "SNAP DMA SF: auxiliary device of sfnum=$SNAP_DMA_SF_NUM not found on $target_ecpf; netdev not disabled"
+		failed="netdev"
+	elif ! out=$(devlink dev param set auxiliary/${aux_dev} name enable_eth value false cmode driverinit 2>&1); then
+		error "SNAP DMA SF: failed to set enable_eth=false on auxiliary/${aux_dev}: $out"
+		failed="netdev"
+	elif ! out=$(devlink dev reload auxiliary/${aux_dev} 2>&1); then
+		error "SNAP DMA SF: failed to reload auxiliary/${aux_dev}: $out"
+		failed="netdev"
 	else
-		debug "SNAP DMA SF: could not find auxiliary device to disable netdev"
+		debug "SNAP DMA SF: disabled netdev on auxiliary/${aux_dev}"
 	fi
 
 	# Bring the SF representor UP (but it must NOT be added to any OVS bridge)
@@ -740,12 +750,23 @@ create_snap_dma_sf()
 	sf_rep=$(mlnx-sf --action show --device $target_ecpf --json 2>/dev/null | \
 		python3 -c "import sys,json; data=json.load(sys.stdin); \
 		[print(sf.get('netdev','')) for sf in data.values() if str(sf.get('sfnum',''))=='$SNAP_DMA_SF_NUM']" 2>/dev/null | head -1)
-	if [ -n "$sf_rep" ]; then
-		ip link set $sf_rep up 2>/dev/null
+	if [ -z "$sf_rep" ]; then
+		error "SNAP DMA SF: representor of sfnum=$SNAP_DMA_SF_NUM not found on $target_ecpf"
+		failed="$failed representor"
+	elif ! out=$(ip link set $sf_rep up 2>&1); then
+		error "SNAP DMA SF: failed to set representor $sf_rep UP: $out"
+		failed="$failed representor"
+	else
 		info "SNAP DMA SF: representor $sf_rep set UP (not added to OVS bridge)"
 	fi
 
-	info "Created SNAP DMA SF on $target_ecpf sfnum=$SNAP_DMA_SF_NUM mac=$snap_dma_sf_mac"
+	# The SF itself exists at this point and stays in place, so the return
+	# value is unchanged; only the summary reports the incomplete setup.
+	if [ -n "$failed" ]; then
+		error "Created SNAP DMA SF on $target_ecpf sfnum=$SNAP_DMA_SF_NUM mac=$snap_dma_sf_mac, but its setup is incomplete (failed:$(echo " $failed" | tr -s ' '))"
+	else
+		info "Created SNAP DMA SF on $target_ecpf sfnum=$SNAP_DMA_SF_NUM mac=$snap_dma_sf_mac"
+	fi
 	return 0
 }
 
