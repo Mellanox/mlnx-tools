@@ -508,10 +508,35 @@ fi
 #   - BF4 platform
 #   - Multi-port eswitch enabled
 #   - At least 2 switchdev ECPFs across two PCI links
-#   - Emulation enabled (PCI_SWITCH_EMU_MNG_ENABLE + at least one emulation type)
-#   - PER_PF_NUM_SF=1 and PF_TOTAL_SF >= SNAP_DMA_SF_NUM
+#   - Emulation enabled on the target ECPF: PCI_SWITCH_EMULATION_ENABLE and at
+#     least one of VIRTIO_NET, NVME, VIRTIO_BLK, VIRTIO_FS or TLP_EMULATION_ENABLE
+#   - PER_PF_NUM_SF=1 and PF_TOTAL_SF has room for the DMA SF
 # The SF is created on the ECPF of the 2nd PCI link that has no RDMA device.
 SNAP_DMA_SF_TARGET_ECPF=""
+
+# Print the current value of an nvconfig parameter of a PCI device.
+# Each parameter is queried separately, because mlxconfig fails the whole
+# query when the firmware does not support one of the requested parameters.
+get_nvconfig_value()
+{
+	local dev=$1
+	local param=$2
+	local output
+
+	output=$(run_mlxconfig "$mftconfig -d ${dev} -e q ${param}")
+	echo "$output" | sed -e 's/^\*//' | \
+		awk -v p="$param" '$1 == p {print $3; exit}'
+}
+
+is_nvconfig_enabled()
+{
+	case "$(get_nvconfig_value $1 $2)" in
+	"True(1)"|1)
+		return 0
+		;;
+	esac
+	return 1
+}
 
 create_snap_dma_sf()
 {
@@ -533,52 +558,13 @@ create_snap_dma_sf()
 		return 1
 	fi
 
-	local emu_found=0
-	local ctrl=""
-	for ctrl in ${SWITCHDEV_DEVICES_LIST[@]}; do
-		# Check emulation is enabled on the ECPF
-		local emu_output
-		emu_output=$(run_mlxconfig "$mftconfig -d ${ctrl} -e q \
-			PCI_SWITCH_EMU_MNG_ENABLE \
-			VIRTIO_NET_EMU_MNG_ENABLE NVME_EMU_MNG_ENABLE \
-			VIRTIO_BLK_EMU_MNG_ENABLE VIRTIO_FS_EMU_MNG_ENABLE")
-
-		if ! (echo "$emu_output" | grep -q 'PCI_SWITCH_EMU_MNG_ENABLE.*True(1)') && \
-		! (echo "$emu_output" | grep 'PCI_SWITCH_EMU_MNG_ENABLE' | awk '{print $3}' | grep -q "^1$"); then
-			debug "SNAP DMA SF: PCI_SWITCH_EMU_MNG_ENABLE not set on $ctrl, skipping"
-			continue
-		fi
-
-		local emu_found=0
-		local emu_type
-		for emu_type in VIRTIO_NET_EMU_MNG_ENABLE NVME_EMU_MNG_ENABLE \
-				VIRTIO_BLK_EMU_MNG_ENABLE VIRTIO_FS_EMU_MNG_ENABLE; do
-			if (echo "$emu_output" | grep -q "${emu_type}.*True(1)") || \
-			(echo "$emu_output" | grep "${emu_type}" | awk '{print $3}' | grep -q "^1$"); then
-				emu_found=1
-				break
-			fi
-		done
-		if [ $emu_found -eq 0 ]; then
-			debug "SNAP DMA SF: no emulation type enabled on $ctrl, skipping"
-			continue
-		fi
-
-		# Check PER_PF_NUM_SF and PF_TOTAL_SF
-		local sf_output
-		sf_output=$(run_mlxconfig "$mftconfig -d ${ctrl} -e q PER_PF_NUM_SF PF_TOTAL_SF")
-		if ! (echo "$sf_output" | grep -q 'PER_PF_NUM_SF.*True(1)') && \
-		! (echo "$sf_output" | grep 'PER_PF_NUM_SF' | awk '{print $3}' | grep -q "^1$"); then
-			debug "SNAP DMA SF: PER_PF_NUM_SF not enabled on $ctrl, skipping"
-			continue
-		fi
-		local total_sf
-		total_sf=$(echo "$sf_output" | grep -o 'PF_TOTAL_SF.*' | awk '{print $3}' | head -1)
-		if [ -n "$total_sf" ] && [ "$total_sf" -lt 1 ] 2>/dev/null; then
-			debug "SNAP DMA SF: PF_TOTAL_SF ($total_sf) is 0, no capacity to create SF, skipping"
-			continue
-		fi
-	done
+	# The switchdev ECPFs must be spread across two PCI links (domain:bus)
+	local links
+	links=$(for dev in ${SWITCHDEV_DEVICES_LIST[@]}; do echo $dev | cut -d: -f1-2; done | sort -u | wc -l)
+	if [ $links -lt 2 ]; then
+		debug "SNAP DMA SF: switchdev ECPFs are not spread across two PCI links, skipping"
+		return 1
+	fi
 
 	# --- Identify the target ECPF on the 2nd PCI link ---
 	# a. List all switchdev ECPFs (ASTRA/HW multiplane excluded upstream)
@@ -624,6 +610,42 @@ create_snap_dma_sf()
 
 	if [ -z "$target_ecpf" ]; then
 		debug "SNAP DMA SF: no eligible 2nd-link ECPF found, skipping"
+		return 1
+	fi
+
+	# Emulation must be enabled on the target ECPF
+	if ! is_nvconfig_enabled $target_ecpf PCI_SWITCH_EMULATION_ENABLE; then
+		info "SNAP DMA SF: PCI_SWITCH_EMULATION_ENABLE not set on $target_ecpf, skipping"
+		return 1
+	fi
+	local emu_type emu_found=0
+	for emu_type in VIRTIO_NET_EMULATION_ENABLE NVME_EMULATION_ENABLE \
+			VIRTIO_BLK_EMULATION_ENABLE VIRTIO_FS_EMULATION_ENABLE \
+			TLP_EMULATION_ENABLE; do
+		if is_nvconfig_enabled $target_ecpf $emu_type; then
+			emu_found=1
+			break
+		fi
+	done
+	if [ $emu_found -eq 0 ]; then
+		info "SNAP DMA SF: no emulation type enabled on $target_ecpf, skipping"
+		return 1
+	fi
+
+	# PER_PF_NUM_SF must be set and PF_TOTAL_SF must have room for the DMA SF
+	if ! is_nvconfig_enabled $target_ecpf PER_PF_NUM_SF; then
+		info "SNAP DMA SF: PER_PF_NUM_SF not enabled on $target_ecpf, skipping"
+		return 1
+	fi
+	local total_sf used_sf conf_sf
+	total_sf=$(get_nvconfig_value $target_ecpf PF_TOTAL_SF)
+	used_sf=$(/bin/ls -d /sys/bus/pci/devices/${target_ecpf}/mlx5_core.sf.* 2>/dev/null | wc -l)
+	conf_sf=$(grep -s -c -- "--device ${target_ecpf}" /etc/mellanox/mlnx-sf.conf)
+	if [ "${conf_sf:-0}" -gt "$used_sf" ]; then
+		used_sf=$conf_sf
+	fi
+	if ! [ "$total_sf" -gt "$used_sf" ] 2>/dev/null; then
+		info "SNAP DMA SF: PF_TOTAL_SF ($total_sf) has no room on $target_ecpf ($used_sf SFs in use or configured), skipping"
 		return 1
 	fi
 
