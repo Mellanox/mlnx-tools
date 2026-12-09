@@ -740,14 +740,18 @@ fi
 if [ ${#SWITCHDEV_DEVICES_LIST[@]} -gt 0 ]; then
 	mkdir -p $(dirname $SNAP_EMU_MNG_MANAGERS_FILE)
 	> $SNAP_EMU_MNG_MANAGERS_FILE
+	em_count=0
 	for em_dev in ${SWITCHDEV_DEVICES_LIST[@]}; do
 		ibdev=$(/bin/ls /sys/bus/pci/devices/${em_dev}/infiniband/ 2>/dev/null | head -1)
 		if [ -n "$ibdev" ]; then
 			echo "$ibdev $em_dev" >> $SNAP_EMU_MNG_MANAGERS_FILE
+			em_count=$((em_count + 1))
 			debug "Exported emulation manager: $ibdev ($em_dev)"
+		else
+			debug "No RDMA device on $em_dev, not exported as emulation manager"
 		fi
 	done
-	info "Exported ${#SWITCHDEV_DEVICES_LIST[@]} emulation managers to $SNAP_EMU_MNG_MANAGERS_FILE"
+	info "Exported $em_count of ${#SWITCHDEV_DEVICES_LIST[@]} switchdev ECPFs as emulation managers to $SNAP_EMU_MNG_MANAGERS_FILE"
 fi
 
 debug "num_of_devs_switchdev: $num_of_devs_switchdev"
