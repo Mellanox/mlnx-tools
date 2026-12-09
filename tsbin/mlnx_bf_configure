@@ -546,12 +546,6 @@ create_snap_dma_sf()
 		return 1
 	fi
 
-	# Must have multiport eswitch enabled
-	if [ "X${ENABLE_ESWITCH_MULTIPORT}" != "Xyes" ]; then
-		debug "SNAP DMA SF: multiport eswitch not enabled, skipping"
-		return 1
-	fi
-
 	# Only the BlueField ECPFs take part. SWITCHDEV_DEVICES_LIST also holds
 	# NIC ECPFs (e.g. the ASTRA CX-9 SuperNICs), which are sorted ahead of
 	# the BlueField ones and normally have no RDMA device of their own: left
@@ -578,6 +572,15 @@ create_snap_dma_sf()
 	links=$(for dev in ${bf_ecpfs[@]}; do echo $dev | cut -d: -f1-2; done | sort -u | wc -l)
 	if [ $links -lt 2 ]; then
 		debug "SNAP DMA SF: BlueField ECPFs are not spread across two PCI links, skipping"
+		return 1
+	fi
+
+	# The multi-port eswitch must actually be active, not just requested:
+	# ENABLE_ESWITCH_MULTIPORT=yes says nothing about whether setting
+	# esw_multiport succeeded. is_esw_multiport_active reads back the real
+	# LAG state from the driver.
+	if ! is_esw_multiport_active "${bf_ecpfs[@]}"; then
+		info "SNAP DMA SF: multi-port eswitch is not active on ${bf_ecpfs[*]}, skipping"
 		return 1
 	fi
 
