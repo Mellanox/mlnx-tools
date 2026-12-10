@@ -110,6 +110,7 @@ rm -rf %{buildroot}
 /sbin/mlnx_bf_configure.env
 /sbin/mlnx_bf_configure_ct
 /sbin/mlnx_bf_configure_ovs
+/sbin/mlnx_bf_configure_reset
 /sbin/mlnx-sf
 /sbin/doca-hugepages
 /sbin/mlnx-bf-hugepages
@@ -124,6 +125,7 @@ rm -rf %{buildroot}
 /etc/mellanox/hugepages.d
 /usr/lib/systemd/system/mlnx-bf-hugepages-ready.service
 /usr/lib/systemd/system/mlnx_bf_configure_ovs.service
+/usr/lib/systemd/system/mlnx_bf_configure_reset.service
 /usr/lib/systemd/system/openvswitch.service.d/hugepages.conf
 /usr/lib/systemd/system/openvswitch-switch.service.d/hugepages.conf
 /usr/lib/systemd/system/ovs-vswitchd.service.d/hugepages.conf
@@ -132,11 +134,13 @@ rm -rf %{buildroot}
 if [ $1 -ge 1 ]; then
 	systemctl daemon-reload >/dev/null 2>&1 || :
 	systemctl enable mlnx_bf_configure_ovs.service >/dev/null 2>&1 || :
+	systemctl enable mlnx_bf_configure_reset.service >/dev/null 2>&1 || :
 fi
 
 %preun
 if [ $1 -eq 0 ]; then
 	systemctl disable mlnx_bf_configure_ovs.service >/dev/null 2>&1 || :
+	systemctl disable mlnx_bf_configure_reset.service >/dev/null 2>&1 || :
 fi
 
 %changelog

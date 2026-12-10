@@ -1,0 +1,20 @@
+[Unit]
+Description=Restore BlueField eswitch configuration after a NIC reset
+Documentation=man:mlnx_bf_configure(8)
+# Boot-time configuration is done by mlnx_bf_configure (run by openibd) and
+# mlnx_bf_configure_ovs. Start after both, so that the configuration this
+# service records is the one they set, and it never runs in parallel with
+# them at boot. After= only: an openibd restart must not stop the monitor.
+After=openibd.service mlnx_bf_configure_ovs.service
+ConditionPathExists=/sbin/mlnx_bf_configure.env
+
+[Service]
+Type=simple
+ExecStart=/sbin/mlnx_bf_configure_reset --monitor
+# The recorded configuration is kept in /run, so a restarted monitor
+# restores the same configuration as before.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

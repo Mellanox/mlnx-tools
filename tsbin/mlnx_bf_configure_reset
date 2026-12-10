@@ -1,0 +1,559 @@
+#!/bin/bash
+# ex:ts=4:sw=4:sts=4:et
+# -*- tab-width: 4; c-basic-offset: 4; indent-tabs-mode: nil -*-
+#
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# This Software is licensed under one of the following licenses:
+#
+# 1) under the terms of the "Common Public License 1.0" a copy of which is
+#    available from the Open Source Initiative, see
+#    http://www.opensource.org/licenses/cpl.php.
+#
+# 2) under the terms of the "The BSD License" a copy of which is
+#    available from the Open Source Initiative, see
+#    http://www.opensource.org/licenses/bsd-license.php.
+#
+# 3) under the terms of the "GNU General Public License (GPL) Version 2" a
+#    copy of which is available from the Open Source Initiative, see
+#    http://www.opensource.org/licenses/gpl-license.php.
+#
+# Licensee has the right to choose one of the above licenses.
+#
+# Redistributions of source code must retain the above copyright
+# notice and one of the license notices.
+#
+# Redistributions in binary form must reproduce both the above copyright
+# notice, one of the license notices in the documentation
+# and/or other materials provided with the distribution.
+#
+# mlnx_bf_configure_reset - restore the eswitch configuration of a BlueField
+# ECPF after a runtime reset of its NIC, e.g. the Secondary Bus Reset that
+# activates a new N/S CX-9 firmware image without rebooting the host.
+#
+# Such a reset reloads the mlx5 driver of the affected PCI functions only.
+# The host and the Arm OS stay up, so mlnx_bf_configure, which openibd runs
+# once at boot, does not run again, and the ECPFs come back in legacy mode
+# without the devlink parameters it set.
+#
+# The script runs as a daemon (mlnx_bf_configure_reset.service):
+#  1. It waits until the boot-time configuration is done, then records the
+#     eswitch mode and the devlink parameters of every ECPF that is in
+#     switchdev mode in $RESET_STATE_DIR/<BDF>. This is the state to
+#     restore. It is recorded once per boot ($RESET_STATE_DIR is on /run),
+#     so a reset that is not restored completely cannot overwrite it.
+#  2. It listens for devlink "dev new" netlink notifications. The kernel
+#     sends one when a devlink instance is registered and when a reload is
+#     performed, including the remote reload that follows a firmware reset
+#     (devlink_remote_reload_actions_performed()).
+#  3. For an event on a recorded ECPF it reconfigures that device only, and
+#     only the values that differ from the recorded ones. No mlxconfig query
+#     is run, so that the restore adds as little as possible to the network
+#     blackout of the reset.
+#
+# Boot is left to mlnx_bf_configure: the service starts after it, and an
+# event that arrives while openibd or mlnx_bf_configure is running, e.g. on
+# "openibd restart", is handled only after they finish, when normally
+# nothing is left to change.
+#
+# Configuration (/etc/mellanox/mlnx-bf.conf):
+#   RESET_RECONFIGURE        auto (default, BlueField-4 only), yes or no
+#   RESET_STATE_DIR          /run/mellanox/reset_state
+#   RESET_READY_TIMEOUT      seconds to wait for the device after the event (30)
+#   RESET_BOOT_WAIT_TIMEOUT  seconds to wait for openibd/mlnx_bf_configure (600)
+
+if [ ! -f /sbin/mlnx_bf_configure.env ]; then
+	echo "Error: /sbin/mlnx_bf_configure.env file not found"
+	exit 1
+fi
+
+. /sbin/mlnx_bf_configure.env
+
+if [ -f /etc/mellanox/mlnx-bf.conf ]; then
+	. /etc/mellanox/mlnx-bf.conf
+fi
+
+RESET_RECONFIGURE=${RESET_RECONFIGURE:-"auto"}
+RESET_STATE_DIR=${RESET_STATE_DIR:-"/run/mellanox/reset_state"}
+RESET_READY_TIMEOUT=${RESET_READY_TIMEOUT:-30}
+RESET_BOOT_WAIT_TIMEOUT=${RESET_BOOT_WAIT_TIMEOUT:-600}
+RESET_LOCK=/run/lock/mlnx_bf_configure_reset.lock
+RESET_MONITOR_LOCK=/run/lock/mlnx_bf_configure_reset.monitor.lock
+
+# devlink parameters that are restored, in the order mlnx_bf_configure sets
+# them. LEGACY_PARAMS can only be changed in legacy mode, before the
+# transition to switchdev; SWITCHDEV_PARAMS are set after it.
+# esw_multiport is handled separately, once the eswitch peers are back.
+LEGACY_PARAMS="lag_port_select_mode encap flow_steering_mode vport_match_mode"
+SWITCHDEV_PARAMS="ct_max_offloaded_conns"
+
+BDF_REGEX='^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$'
+
+# Number of values changed by restore_device()
+RESTORE_CHANGES=0
+
+usage()
+{
+	cat <<EOF
+Usage: $prog --monitor | --device <BDF> | --save-state
+
+  --monitor       Record the current configuration (once per boot) and
+                  restore it on every ECPF that receives a devlink
+                  "dev new" event. Run by mlnx_bf_configure_reset.service.
+  --device <BDF>  Restore the recorded configuration of one ECPF now.
+  --save-state    Record the current configuration again, replacing the
+                  recorded one (e.g. after changing it by hand).
+EOF
+}
+
+# Note: the helpers in mlnx_bf_configure.env assign variables such as dev,
+# mode, name, value, rc and i without "local". Bash scoping is dynamic, so
+# the functions below avoid those names for their own locals.
+
+# Print the eswitch mode of PCI device $1, or nothing while it is not ready.
+# Unlike get_eswitch_mode() it logs nothing, as it is also used to poll a
+# device that is still being reset.
+cur_eswitch_mode()
+{
+	local bdf=$1 compat_file
+
+	compat_file=$(/bin/ls -1 /sys/bus/pci/devices/${bdf}/net/*/compat/*/mode 2> /dev/null | head -1)
+	if [ -n "$compat_file" ]; then
+		cat "$compat_file" 2> /dev/null
+		return
+	fi
+	devlink dev eswitch show pci/${bdf} 2> /dev/null | \
+		awk '{for (n = 1; n < NF; n++) if ($n == "mode") {print $(n + 1); exit}}'
+}
+
+# Print the value of devlink parameter $2 of PCI device $1, or nothing when
+# the device does not have it. Not every parameter exists on every kernel, so
+# a missing one is not logged.
+get_param()
+{
+	local bdf=$1 pname=$2 compat_file
+
+	if [ "$pname" == "flow_steering_mode" ]; then
+		compat_file=$(/bin/ls -1 /sys/bus/pci/devices/${bdf}/net/*/compat/*/steering_mode 2> /dev/null | head -1)
+	else
+		compat_file=$(/bin/ls -1 /sys/bus/pci/devices/${bdf}/net/*/compat/*/${pname} 2> /dev/null | head -1)
+	fi
+	if [ -n "$compat_file" ]; then
+		cat "$compat_file" 2> /dev/null
+		return
+	fi
+	devlink dev param show pci/${bdf} name ${pname} 2> /dev/null | \
+		awk '$1 == "cmode" && $3 == "value" {print $4; exit}'
+}
+
+set_param()
+{
+	local bdf=$1 pname=$2 pval=$3
+
+	if [ "$pname" == "flow_steering_mode" ]; then
+		set_steering_mode ${bdf} ${pval}
+	else
+		set_dev_param ${bdf} ${pname} ${pval} "${bdf}:"
+	fi
+}
+
+# Print the recorded value of key $2 for device $1
+state_value()
+{
+	sed -n "s/^$2=//p" "$RESET_STATE_DIR/$1" 2> /dev/null | head -1
+}
+
+# Print the BDFs that have a recorded state
+recorded_devices()
+{
+	local f b
+
+	for f in "$RESET_STATE_DIR"/*; do
+		b=${f##*/}
+		[[ "$b" =~ $BDF_REGEX ]] && [ -f "$f" ] && echo "$b"
+	done
+}
+
+is_esw_multiport_on()
+{
+	case "$1" in
+		true|1) return 0 ;;
+	esac
+	return 1
+}
+
+# True while openibd is starting or stopping, or while mlnx_bf_configure
+# or mlnx_bf_configure_ovs is running.
+boot_config_running()
+{
+	if pgrep -f "[/ ]mlnx_bf_configure(_ovs)?( |$)" > /dev/null 2>&1; then
+		return 0
+	fi
+	case "$(systemctl is-active openibd.service 2> /dev/null)" in
+		activating|deactivating|reloading)
+			return 0
+			;;
+	esac
+	return 1
+}
+
+wait_for_boot_config()
+{
+	local timeout=$1 n=0
+
+	while boot_config_running; do
+		if [ $n -ge $timeout ]; then
+			return 1
+		fi
+		sleep 1
+		n=$((n + 1))
+	done
+	return 0
+}
+
+# Wait until the eswitch of device $1 can be queried again
+wait_for_dev_ready()
+{
+	local bdf=$1 timeout=$2 n=0
+
+	while [ -z "$(cur_eswitch_mode $bdf)" ]; do
+		if [ $n -ge $timeout ]; then
+			return 1
+		fi
+		sleep 1
+		n=$((n + 1))
+	done
+	return 0
+}
+
+# Record the configuration of every ECPF that is in switchdev mode
+save_state()
+{
+	local bdf dev_id pname pval primary sec n=0
+
+	mkdir -p "$RESET_STATE_DIR"
+	rm -f "$RESET_STATE_DIR"/*
+
+	for bdf in $(devlink dev show 2> /dev/null | \
+			awk '/^pci\// {b = tolower($1); sub(/^pci\//, "", b); sub(/:$/, "", b); print b}' | \
+			sort -u); do
+		dev_id=$(cat /sys/bus/pci/devices/${bdf}/device 2> /dev/null)
+		if ! echo "$dev_id" | grep -qiE "$SUPPORTED_DEVICES"; then
+			continue
+		fi
+		if [ "$(cur_eswitch_mode $bdf)" != "switchdev" ]; then
+			debug "$bdf is not in switchdev mode, not recorded"
+			continue
+		fi
+		{
+			echo "device_id=$dev_id"
+			echo "eswitch_mode=switchdev"
+			for pname in $LEGACY_PARAMS $SWITCHDEV_PARAMS esw_multiport; do
+				pval=$(get_param $bdf $pname)
+				if [ -n "$pval" ]; then
+					echo "${pname}=${pval}"
+				fi
+			done
+		} > "$RESET_STATE_DIR/$bdf"
+		n=$((n + 1))
+	done
+
+	# A Socket Direct secondary can only enter switchdev mode after its
+	# primary. Record the primary now: its debugfs directory, which lists the
+	# secondaries, is gone while the primary is being reset.
+	for primary in $(recorded_devices); do
+		if ! (is_sd_primary "$primary"); then
+			continue
+		fi
+		for sec in $(get_sd_secondaries "$primary"); do
+			if [ -f "$RESET_STATE_DIR/$sec" ]; then
+				echo "sd_primary=$primary" >> "$RESET_STATE_DIR/$sec"
+			fi
+		done
+	done
+
+	for bdf in $(recorded_devices); do
+		info "Recorded configuration of $bdf: $(grep -v '^device_id=' "$RESET_STATE_DIR/$bdf" | tr '\n' ' ')"
+	done
+	info "Recorded the configuration of $n switchdev ECPF(s) in $RESET_STATE_DIR"
+}
+
+# Print the first eswitch peer of $1 that is recorded in switchdev mode but
+# is not back in it yet. The multi-port eswitch LAG needs all of them.
+# For a CX-9 the peers are the ECPFs of the same SuperNIC (PCI domain:bus),
+# as in mlnx_bf_configure; for a BlueField they are all BlueField ECPFs.
+esw_multiport_peer_not_ready()
+{
+	local bdf=$1 peer dev_id
+
+	dev_id=$(state_value $bdf device_id)
+	for peer in $(recorded_devices); do
+		if [ "$peer" == "$bdf" ] || \
+		   [ "$(state_value $peer eswitch_mode)" != "switchdev" ]; then
+			continue
+		fi
+		if echo "$dev_id" | grep -qiE "$CX9_DEVICE_ID"; then
+			[ "${peer%:*}" == "${bdf%:*}" ] || continue
+		else
+			state_value $peer device_id | grep -qiE "$BLUEFIELD_DEVICES" || continue
+		fi
+		if [ "$(cur_eswitch_mode $peer)" != "switchdev" ]; then
+			echo "$peer"
+			return
+		fi
+	done
+}
+
+# Mark device $1 to be retried after the next device is restored
+set_pending()
+{
+	touch "$RESET_STATE_DIR/$1.pending"
+}
+
+# Restore the recorded configuration of ECPF $1.
+# Returns 0 when the device matches the recorded state, 1 when a value
+# could not be restored, and 2 when it has to wait for another device (its
+# Socket Direct primary or a multi-port eswitch peer). In that case it is
+# marked pending and retried after the next device is restored.
+restore_device()
+{
+	local bdf=$1
+	local want cur cur_mode pname blocker ret=0
+
+	rm -f "$RESET_STATE_DIR/$bdf.pending"
+	cur_mode=$(cur_eswitch_mode $bdf)
+
+	for pname in $LEGACY_PARAMS; do
+		want=$(state_value $bdf $pname)
+		[ -n "$want" ] || continue
+		cur=$(get_param $bdf $pname)
+		[ "$cur" == "$want" ] && continue
+		if [ "$cur_mode" != "legacy" ]; then
+			# Leaving switchdev mode would remove the representors of a
+			# running device, i.e. a second outage. Leave it to an
+			# explicit mlnx_bf_configure run.
+			error "$bdf: $pname is '$cur' instead of '$want', but it can only be changed in legacy mode and the device is in $cur_mode mode. Not changed."
+			ret=1
+			continue
+		fi
+		info "$bdf: restoring $pname '$want' (was '$cur')"
+		if set_param $bdf $pname "$want"; then
+			RESTORE_CHANGES=$((RESTORE_CHANGES + 1))
+		else
+			ret=1
+		fi
+	done
+
+	want=$(state_value $bdf eswitch_mode)
+	if [ "$want" == "switchdev" ] && [ "$cur_mode" != "switchdev" ]; then
+		blocker=$(state_value $bdf sd_primary)
+		if [ -n "$blocker" ] && [ "$(cur_eswitch_mode $blocker)" != "switchdev" ]; then
+			info "$bdf: waiting for its Socket Direct primary $blocker to return to switchdev mode"
+			set_pending $bdf
+			return 2
+		fi
+		info "$bdf: restoring switchdev mode (was '$cur_mode')"
+		if ! set_eswitch_mode $bdf switchdev; then
+			if echo "$DEVLINK_OUTPUT" | grep -q "must match primary eswitch mode"; then
+				set_pending $bdf
+				return 2
+			fi
+			return 1
+		fi
+		RESTORE_CHANGES=$((RESTORE_CHANGES + 1))
+	fi
+
+	for pname in $SWITCHDEV_PARAMS; do
+		want=$(state_value $bdf $pname)
+		[ -n "$want" ] || continue
+		cur=$(get_param $bdf $pname)
+		[ "$cur" == "$want" ] && continue
+		info "$bdf: restoring $pname '$want' (was '$cur')"
+		if set_param $bdf $pname "$want"; then
+			RESTORE_CHANGES=$((RESTORE_CHANGES + 1))
+		else
+			ret=1
+		fi
+	done
+
+	if is_esw_multiport_on "$(state_value $bdf esw_multiport)" && \
+	   ! is_esw_multiport_active $bdf; then
+		blocker=$(esw_multiport_peer_not_ready $bdf)
+		if [ -n "$blocker" ]; then
+			info "$bdf: waiting for $blocker to return to switchdev mode before enabling the multi-port eswitch"
+			set_pending $bdf
+			return 2
+		fi
+		info "$bdf: restoring the multi-port eswitch"
+		if set_dev_param $bdf esw_multiport 1 "ESW Multiport:"; then
+			RESTORE_CHANGES=$((RESTORE_CHANGES + 1))
+		else
+			ret=1
+		fi
+	fi
+
+	return $ret
+}
+
+# Retry the devices that were waiting for another one. Repeat while a pass
+# completes one of them, as it may be the one another pending device needs.
+process_pending()
+{
+	local f bdf pass progress
+
+	for pass in 1 2 3 4; do
+		progress=0
+		for f in "$RESET_STATE_DIR"/*.pending; do
+			[ -e "$f" ] || continue
+			bdf=${f##*/}
+			bdf=${bdf%.pending}
+			RESTORE_CHANGES=0
+			restore_device $bdf
+			case $? in
+				0)
+					info "$bdf: configuration restored"
+					progress=1
+					;;
+				1)
+					error "$bdf: configuration only partly restored, see the errors above"
+					progress=1
+					;;
+			esac
+		done
+		[ $progress -eq 1 ] || break
+	done
+}
+
+handle_device()
+{
+	local bdf=$1
+
+	if [ ! -f "$RESET_STATE_DIR/$bdf" ]; then
+		debug "$bdf: no recorded configuration, ignoring the event"
+		return 0
+	fi
+
+	info "$bdf: devlink device event, checking its configuration"
+
+	if boot_config_running; then
+		info "$bdf: openibd or mlnx_bf_configure is running, waiting for it to finish"
+		if ! wait_for_boot_config $RESET_BOOT_WAIT_TIMEOUT; then
+			error "$bdf: openibd or mlnx_bf_configure still running after ${RESET_BOOT_WAIT_TIMEOUT}s, not reconfigured"
+			return 1
+		fi
+	fi
+
+	if ! wait_for_dev_ready $bdf $RESET_READY_TIMEOUT; then
+		error "$bdf: eswitch not ready after ${RESET_READY_TIMEOUT}s, not reconfigured"
+		return 1
+	fi
+
+	# Serialize with other instances (e.g. a manual --device run), as
+	# mlnx_bf_configure does the eswitch transitions sequentially.
+	exec 9> "$RESET_LOCK"
+	flock 9
+
+	RESTORE_CHANGES=0
+	restore_device $bdf
+	case $? in
+		0)
+			if [ $RESTORE_CHANGES -gt 0 ]; then
+				info "$bdf: configuration restored"
+			else
+				info "$bdf: configuration already matches the recorded one, nothing to do"
+			fi
+			;;
+		1)
+			error "$bdf: configuration only partly restored, see the errors above"
+			;;
+	esac
+	process_pending
+
+	flock -u 9
+	exec 9>&-
+}
+
+run_monitor()
+{
+	local line bdf monitor_cmd="devlink monitor dev"
+
+	case "${RESET_RECONFIGURE}" in
+		no)
+			info "RESET_RECONFIGURE=no: not monitoring device resets"
+			exit 0
+			;;
+		yes)
+			;;
+		*)
+			if ! is_bf4; then
+				info "Not a BlueField-4: not monitoring device resets (set RESET_RECONFIGURE=yes to enable)"
+				exit 0
+			fi
+			;;
+	esac
+
+	exec 8> "$RESET_MONITOR_LOCK"
+	if ! flock -n 8; then
+		error "Another instance is already monitoring device resets. Exiting."
+		exit 1
+	fi
+
+	if ! wait_for_boot_config $RESET_BOOT_WAIT_TIMEOUT; then
+		error "openibd or mlnx_bf_configure still running after ${RESET_BOOT_WAIT_TIMEOUT}s"
+	fi
+
+	if [ -z "$(recorded_devices)" ]; then
+		save_state
+	else
+		info "Using the configuration recorded in $RESET_STATE_DIR"
+	fi
+	if [ -z "$(recorded_devices)" ]; then
+		info "No ECPF in switchdev mode, nothing to restore after a reset"
+		exit 0
+	fi
+
+	# Line-buffer the output: the events are read through a pipe.
+	if command -v stdbuf > /dev/null 2>&1; then
+		monitor_cmd="stdbuf -oL $monitor_cmd"
+	fi
+
+	info "Listening for devlink device events"
+	while read -r line; do
+		if [[ "$line" =~ ^\[dev,new\][[:space:]]+pci/([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]) ]]; then
+			bdf=${BASH_REMATCH[1],,}
+			handle_device $bdf
+		fi
+	done < <($monitor_cmd 2>&1)
+
+	error "devlink monitor exited"
+	exit 1
+}
+
+### MAIN ###
+case "$1" in
+	--monitor)
+		run_monitor
+		;;
+	--device)
+		bdf=${2,,}
+		if ! [[ "$bdf" =~ $BDF_REGEX ]]; then
+			usage >&2
+			exit 1
+		fi
+		if [ ! -f "$RESET_STATE_DIR/$bdf" ]; then
+			echo "No recorded configuration for $bdf in $RESET_STATE_DIR" >&2
+			exit 1
+		fi
+		handle_device $bdf
+		;;
+	--save-state)
+		save_state
+		;;
+	-h|--help)
+		usage
+		;;
+	*)
+		usage >&2
+		exit 1
+		;;
+esac
