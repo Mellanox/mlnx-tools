@@ -226,6 +226,155 @@ wait_for_dev_ready()
 	return 0
 }
 
+# Print one "sf=" line for every active SF of ECPF $1, for the state file.
+# A reset of the NIC removes its SFs: the ones created from mlnx-sf.conf and
+# the SNAP DMA SF that mlnx_bf_configure creates. hw_addr, trust and RoCE
+# are recorded so that the SF is recreated as it was, and eth=0 marks an SF
+# whose netdev was disabled (enable_eth=false, e.g. the SNAP DMA SF).
+# controller= is recorded for external (host controller) SFs only.
+record_sfs()
+{
+	local bdf=$1
+
+	mlnx-sf --action show --device $bdf --json 2> /dev/null | python3 -c '
+import sys, json
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for idx, sf in data.items():
+    if not idx.startswith("pci/" + sys.argv[1] + "/") or "sfnum" not in sf:
+        continue
+    fn = sf.get("function", {})
+    if fn.get("state", "active") != "active":
+        continue
+    out = ["sfnum=%s" % sf["sfnum"], "pfnum=%s" % sf.get("pfnum", 0)]
+    external = sf.get("external", False) in (True, "true")
+    if external:
+        out.append("controller=%s" % sf.get("controller", 0))
+    mac = fn.get("hw_addr", "")
+    if mac and mac != "00:00:00:00:00:00":
+        out.append("hw_addr=" + mac)
+    out.append("trust=%s" % fn.get("trust", "NA"))
+    out.append("roce=%s" % str(fn.get("roce", "NA")).lower())
+    out.append("eth=%d" % (1 if external or sf.get("sf_netdev") else 0))
+    print("sf=" + ",".join(out))
+' "$bdf"
+}
+
+# Print the devlink port line of SF sfnum $4 on PF $3 of ECPF $1, controller
+# $2 (empty for a local SF), or nothing when the SF does not exist.
+sf_port_line()
+{
+	local bdf=$1 ctrl=$2 pfn=$3 sfn=$4
+
+	devlink port show 2> /dev/null | grep -E "^pci/${bdf}/[0-9]+: " | \
+		grep " flavour pcisf " | grep " pfnum ${pfn} sfnum ${sfn} " | \
+		if [ -n "$ctrl" ]; then
+			grep " controller ${ctrl} "
+		else
+			grep -v " external true"
+		fi | head -1
+}
+
+# Recreate the recorded SFs of ECPF $1 that are missing, in the recorded
+# order (mlnx-sf lists them by port index, so the SNAP DMA SF, created first
+# at boot, is created first again). Returns 1 when one could not be created
+# or set up as recorded.
+restore_sfs()
+{
+	local bdf=$1
+	local line kv sfn pfn ctrl mac trust roce eth args out aux auxd n rep ret=0
+	local -a kvs
+
+	while read -r line; do
+		[ -n "$line" ] || continue
+		sfn="" pfn=0 ctrl="" mac="" trust="" roce="" eth=1
+		IFS=',' read -ra kvs <<< "$line"
+		for kv in "${kvs[@]}"; do
+			case "$kv" in
+				sfnum=*) sfn=${kv#*=} ;;
+				pfnum=*) pfn=${kv#*=} ;;
+				controller=*) ctrl=${kv#*=} ;;
+				hw_addr=*) mac=${kv#*=} ;;
+				trust=*) trust=${kv#*=} ;;
+				roce=*) roce=${kv#*=} ;;
+				eth=*) eth=${kv#*=} ;;
+			esac
+		done
+		[ -n "$sfn" ] || continue
+
+		if [ -n "$(sf_port_line $bdf "$ctrl" $pfn $sfn)" ]; then
+			debug "$bdf: SF sfnum=$sfn exists"
+			continue
+		fi
+
+		args="--device $bdf --sfnum $sfn --pfnum $pfn"
+		[ -n "$ctrl" ] && args="$args --controller $ctrl"
+		[ -n "$mac" ] && args="$args --hwaddr $mac"
+		[ "$trust" == "on" ] && args="$args --enable-trust"
+		[ "$roce" == "false" ] && args="$args --disable-roce"
+
+		info "$bdf: recreating SF sfnum=$sfn"
+		if ! out=$(mlnx-sf --action create $args 2>&1); then
+			error "$bdf: failed to recreate SF sfnum=$sfn: $out"
+			ret=1
+			continue
+		fi
+		info "$bdf: $out"
+		RESTORE_CHANGES=$((RESTORE_CHANGES + 1))
+
+		# Disable the netdev again, as mlnx_bf_configure does for the SNAP
+		# DMA SF (FR 5040591)
+		if [ "$eth" == "0" ] && [ -z "$ctrl" ]; then
+			aux=""
+			for n in $(seq 50); do
+				for auxd in /sys/bus/pci/devices/${bdf}/mlx5_core.sf.*; do
+					[ -e "$auxd/sfnum" ] || continue
+					if [ "$(cat $auxd/sfnum 2> /dev/null)" == "$sfn" ]; then
+						aux=${auxd##*/}
+						break
+					fi
+				done
+				[ -n "$aux" ] && break
+				sleep 0.1
+			done
+			if [ -z "$aux" ]; then
+				error "$bdf: auxiliary device of SF sfnum=$sfn not found; netdev not disabled"
+				ret=1
+			elif ! out=$(devlink dev param set auxiliary/${aux} name enable_eth value false cmode driverinit 2>&1) || \
+			     ! out=$(devlink dev reload auxiliary/${aux} 2>&1); then
+				error "$bdf: failed to disable the netdev of SF sfnum=$sfn on auxiliary/${aux}: $out"
+				ret=1
+			else
+				info "$bdf: disabled the netdev of SF sfnum=$sfn on auxiliary/${aux}"
+			fi
+		fi
+
+		# Bring the representor up once udev has renamed it
+		rep=""
+		for n in $(seq 50); do
+			rep=$(sf_port_line $bdf "$ctrl" $pfn $sfn | \
+				awk '{for (k = 1; k < NF; k++) if ($k == "netdev") {print $(k + 1); exit}}')
+			case "$rep" in
+				""|eth*) sleep 0.1 ;;
+				*) break ;;
+			esac
+		done
+		if [ -z "$rep" ]; then
+			error "$bdf: representor of SF sfnum=$sfn not found"
+			ret=1
+		elif ! out=$(ip link set dev $rep up 2>&1); then
+			error "$bdf: failed to set representor $rep of SF sfnum=$sfn up: $out"
+			ret=1
+		else
+			info "$bdf: representor $rep of SF sfnum=$sfn is up"
+		fi
+	done < <(sed -n 's/^sf=//p' "$RESET_STATE_DIR/$bdf")
+
+	return $ret
+}
+
 # Record the configuration of every ECPF that is in switchdev mode
 save_state()
 {
@@ -254,6 +403,7 @@ save_state()
 					echo "${pname}=${pval}"
 				fi
 			done
+			record_sfs $bdf
 		} > "$RESET_STATE_DIR/$bdf"
 		n=$((n + 1))
 	done
@@ -390,6 +540,12 @@ restore_device()
 		else
 			ret=1
 		fi
+	fi
+
+	# SFs last, as at boot: they need switchdev mode, and the SNAP DMA SF
+	# is created after the multi-port eswitch is enabled.
+	if ! restore_sfs $bdf; then
+		ret=1
 	fi
 
 	return $ret
