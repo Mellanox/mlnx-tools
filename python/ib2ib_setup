@@ -72,7 +72,7 @@ def chunks(l, n):
 def dic2csv(my_dict,my_file,no_of_column):
 	"""get dict, filename, and nomber of coumn in file. 
 		generate csv file with of the dict"""
-	with open(my_file, 'wb') as csv_file:
+	with open(my_file, 'w', newline='') as csv_file:
 		writer = csv.writer(csv_file, delimiter=' ')
 		for key, value in my_dict.items():
 			if (key!=None):
@@ -117,7 +117,7 @@ class ib2ib(object):
 		if_name=self.device
 		sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 		sockfd = sock.fileno()
-		ifreq = struct.pack('16sH14s', if_name, socket.AF_INET, b'\x00'*14)
+		ifreq = struct.pack('16sH14s', if_name.encode(), socket.AF_INET, b'\x00'*14)
 		try:
 			result = fcntl.ioctl(sockfd, SIOCGIFADDR, ifreq)
 		except IOError as e :
@@ -192,6 +192,7 @@ class ib2ib(object):
 		host_dict[self.local_guid]=self.local_hostname
 		p = Popen(['ibnetdiscover','-H','--Ca',self.HCA], stdin=PIPE, stdout=PIPE, stderr=PIPE)
 		output, err = p.communicate()
+		output = output.decode()
 		if (p.returncode==0): 
 			for line in output.splitlines():
 				q=line.split()
@@ -235,6 +236,7 @@ class ib2ib(object):
 		cmd='ibnetdiscover -p --Ca '+self.HCA
 		p = Popen(cmd.split(), stdin=PIPE, stdout=PIPE, stderr=PIPE)
 		output, err = p.communicate(b"input data that is passed to subprocess' stdin")
+		output = output.decode()
 		CA_regx= re.compile(r'\b^CA .*$', flags=re.M)
 		CAs=CA_regx.findall(output)
 		for CA in CAs :
@@ -291,8 +293,9 @@ class ib2ib(object):
 				processes.append(p)
 			for p in processes:
 				output, err = p.communicate()
+				output = output.decode()
 				if "reply"  in output :
-					mac_regx= re.compile('[\:\-]'.join(['([0-9A-F]{1,2})']*20) , re.IGNORECASE)
+					mac_regx= re.compile(r'[\:\-]'.join(['([0-9A-F]{1,2})']*20) , re.IGNORECASE)
 					ip_regx=re.compile(r"reply .*(\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b)")
 					mac=mac_regx.findall(output)[0]
 					found_ip=ip_regx.findall(output)[0]
