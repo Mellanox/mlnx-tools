@@ -32,7 +32,15 @@ if [ ! -f /sbin/mlnx_bf_configure.env ]; then
 	exit 1
 fi
 
-/bin/rm -f /run/mlnx_bf_configure_sync
+/bin/rm -f /run/mlnx_bf_configure_sync /run/mlnx_bf_configure_done
+
+# /run/mlnx_bf_configure_done marks that this script has finished, on every
+# exit path (success, failure, Controller device, no switchdev devices).
+# mlnx_bf_configure_wait, run before ovs-vswitchd starts, waits for it, so
+# that OVS does not probe the uplinks and representors while they are still
+# being moved to switchdev mode. /run/mlnx_bf_configure_sync, created only on
+# the success path, keeps its meaning for mlnx_bf_configure_ovs.
+trap 'touch /run/mlnx_bf_configure_done' EXIT
 
 . /sbin/mlnx_bf_configure.env
 

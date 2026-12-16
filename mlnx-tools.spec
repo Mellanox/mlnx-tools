@@ -111,6 +111,7 @@ rm -rf %{buildroot}
 /sbin/mlnx_bf_configure_ct
 /sbin/mlnx_bf_configure_ovs
 /sbin/mlnx_bf_configure_reset
+/sbin/mlnx_bf_configure_wait
 /sbin/mlnx-sf
 /sbin/doca-hugepages
 /sbin/mlnx-bf-hugepages
@@ -129,6 +130,7 @@ rm -rf %{buildroot}
 /usr/lib/systemd/system/openvswitch.service.d/hugepages.conf
 /usr/lib/systemd/system/openvswitch-switch.service.d/hugepages.conf
 /usr/lib/systemd/system/ovs-vswitchd.service.d/hugepages.conf
+/usr/lib/systemd/system/ovs-vswitchd.service.d/mlnx-bf-configure.conf
 
 %post
 if [ $1 -ge 1 ]; then

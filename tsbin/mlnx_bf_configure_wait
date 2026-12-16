@@ -1,0 +1,78 @@
+#!/bin/bash
+#
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# This Software is licensed under one of the following licenses:
+#
+# 1) under the terms of the "Common Public License 1.0" a copy of which is
+#    available from the Open Source Initiative, see
+#    http://www.opensource.org/licenses/cpl.php.
+#
+# 2) under the terms of the "The BSD License" a copy of which is
+#    available from the Open Source Initiative, see
+#    http://www.opensource.org/licenses/bsd-license.php.
+#
+# 3) under the terms of the "GNU General Public License (GPL) Version 2" a
+#    copy of which is available from the Open Source Initiative, see
+#    http://www.opensource.org/licenses/gpl-license.php.
+#
+# Licensee has the right to choose one of the above licenses.
+#
+# mlnx_bf_configure_wait - wait for mlnx_bf_configure to finish.
+#
+# Run as ExecStartPre= of ovs-vswitchd on a BlueField DPU. mlnx_bf_configure
+# moves the eswitches to switchdev mode and creates the representors and
+# SFs. If ovs-vswitchd starts in the middle of that, with OVS-DOCA it probes
+# ports that are being re-created: ibv_alloc_pd() fails with EIO, the DPDK
+# attach fails and ovs-vswitchd crashes. This happens on Oracle Linux, where
+# mlnx_bf_configure runs from the ib_umad modprobe hook inside
+# rdma-load-modules@infiniband.service and nothing orders OVS after it.
+#
+# A timed poll rather than systemd ordering: the unit that runs
+# mlnx_bf_configure differs between distributions (openibd.service, or
+# rdma-load-modules@infiniband.service, which udev starts at an arbitrary
+# point), and a poll cannot create an ordering cycle.
+#
+# The script never fails: when the timeout expires, OVS starts anyway.
+#
+# Settings (/etc/mellanox/mlnx-ovs.conf):
+#   BF_CONFIGURE_WAIT_TIMEOUT - seconds to wait, default 120. 0 disables
+#                               the wait.
+
+DONE_FILE=/run/mlnx_bf_configure_done
+
+log() { echo "mlnx_bf_configure_wait: $*"; }
+
+# BlueField DPU only (/etc/mlnx-release is shipped by BlueField images only).
+# On a host, mlnx_bf_configure does not run and there is nothing to wait for.
+if [ ! -e /etc/mlnx-release ] || \
+   ! lspci -nD -d 15b3: 2>/dev/null | grep -qE 'a2d[26cf]'; then
+	exit 0
+fi
+
+if [ -f /etc/mellanox/mlnx-ovs.conf ]; then
+	. /etc/mellanox/mlnx-ovs.conf
+fi
+BF_CONFIGURE_WAIT_TIMEOUT=${BF_CONFIGURE_WAIT_TIMEOUT:-120}
+
+if ! [[ "$BF_CONFIGURE_WAIT_TIMEOUT" =~ ^[0-9]+$ ]]; then
+	log "invalid BF_CONFIGURE_WAIT_TIMEOUT='$BF_CONFIGURE_WAIT_TIMEOUT', using 120"
+	BF_CONFIGURE_WAIT_TIMEOUT=120
+fi
+
+if [ "$BF_CONFIGURE_WAIT_TIMEOUT" -eq 0 ] || [ -e "$DONE_FILE" ]; then
+	exit 0
+fi
+
+log "waiting up to ${BF_CONFIGURE_WAIT_TIMEOUT}s for mlnx_bf_configure to finish"
+start=$SECONDS
+while [ ! -e "$DONE_FILE" ]; do
+	if [ $((SECONDS - start)) -ge "$BF_CONFIGURE_WAIT_TIMEOUT" ]; then
+		log "mlnx_bf_configure did not finish within ${BF_CONFIGURE_WAIT_TIMEOUT}s, starting ovs-vswitchd anyway"
+		exit 0
+	fi
+	sleep 0.5
+done
+
+log "mlnx_bf_configure finished after $((SECONDS - start))s"
+exit 0
