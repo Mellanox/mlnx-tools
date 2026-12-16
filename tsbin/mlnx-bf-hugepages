@@ -23,6 +23,10 @@
 #     HUGEPAGE_SIZE=2048
 #     HUGEPAGE_NUM=2048
 #
+#   Without the configuration file, the built-in default below is applied on
+#   a BlueField DPU only. On a host nothing is configured, so that hugepages
+#   stay under the control of the user or the platform.
+#
 
 set -e
 
@@ -36,6 +40,15 @@ DEF_NUM=2048
 
 log() { echo "mlnx-bf-hugepages: $*"; }
 err() { echo "mlnx-bf-hugepages: ERROR: $*" >&2; }
+
+# The built-in default is meant for OVS-DOCA on the BlueField Arm. A host with
+# a BlueField card also lists the BlueField PCI IDs, so require
+# /etc/mlnx-release, which only BlueField images ship (the same check as
+# is_bf4() in mlnx_bf_configure.env).
+is_bluefield_dpu() {
+    [ -e /etc/mlnx-release ] || return 1
+    lspci -nD -d 15b3: 2>/dev/null | grep -qE 'a2d[26cf]'
+}
 
 # ── parse one HUGEPAGE_APP value into APP_NAME, APP_SIZE, APP_NUM ──
 # Accepts either:
@@ -86,7 +99,13 @@ elif [ -n "${HUGEPAGE_APP+set}" ]; then
     # Scalar — single entry (new combined or legacy format).
     APPS=("$HUGEPAGE_APP")
 else
-    # No conf file or empty — use built-in default.
+    # No conf file or empty. Apply the built-in default only on a BlueField
+    # DPU; on a host, hugepages belong to the user or the platform (for
+    # example DMS on Spectrum-X), so leave them alone.
+    if ! is_bluefield_dpu; then
+        log "$CONF not found and not running on a BlueField DPU, not configuring hugepages"
+        exit 0
+    fi
     APPS=("$DEF_APP $DEF_SIZE $DEF_NUM")
 fi
 
