@@ -32,6 +32,9 @@ set -e
 
 CONF=/etc/mellanox/hugepages.conf
 DOCA_HP=/usr/sbin/doca-hugepages
+if [ ! -x "$DOCA_HP" ] && [ -x /sbin/doca-hugepages ]; then
+    DOCA_HP=/sbin/doca-hugepages
+fi
 
 # Defaults — single app, matching the previous service unit.
 DEF_APP="ovs-doca (default)"

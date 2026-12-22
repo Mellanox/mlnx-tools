@@ -82,6 +82,10 @@ fi
 need_restart=false
 
 HUGEPAGES_TOOL=/usr/sbin/doca-hugepages
+if [ ! -x "$HUGEPAGES_TOOL" ] && [ -x /sbin/doca-hugepages ]; then
+	HUGEPAGES_TOOL=/sbin/doca-hugepages
+fi
+
 OVS_DEFAULT_HUGEPAGE_SIZE=2048
 OVS_DEFAULT_HUGEPAGE_NUM=512
 OVS_DEFAULT_HUGEPAGE_NUM_BF4=2048

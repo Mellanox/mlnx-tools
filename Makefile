@@ -44,6 +44,9 @@ install:
 	$(INSTALL) -m 0755 $(PYTHON_SBIN) -t $(DESTDIR)$(SBIN_DIR)/
 	$(INSTALL) -m 0755 $(PYTHON_BIN) -t $(DESTDIR)$(BIN_DIR)/
 	$(INSTALL) -m 0644 systemd/*.service -t $(DESTDIR)$(SYSTEMD_DIR)/
+	# Use the installed helper path even when /sbin and /usr/sbin are separate.
+	sed -i 's|/usr/sbin/mlnx-bf-hugepages|$(SBIN_TDIR)/mlnx-bf-hugepages|' \
+		$(DESTDIR)$(SYSTEMD_DIR)/mlnx-bf-hugepages-ready.service
 	$(INSTALL) -m 0644 systemd/$(OVS_DROPIN)/*.conf -t $(DESTDIR)$(SYSTEMD_DIR)/$(OVS_DROPIN)/
 	$(INSTALL) -m 0644 systemd/$(VSWITCHD_DROPIN)/*.conf -t $(DESTDIR)$(SYSTEMD_DIR)/$(VSWITCHD_DROPIN)/
 	mkdir -p $(DESTDIR)/etc/mellanox/hugepages.d/
