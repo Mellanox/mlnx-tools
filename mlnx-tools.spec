@@ -78,6 +78,17 @@ touch mlnx-tools-files
 export PKG_VERSION="%{version}"
 %make_install SBIN_DIR=%{_sbindir}
 
+%if 0%{?sle_version} == 150700 && !0%{?is_opensuse}
+# SLES 15 SP7 installs both hugepage helpers in /sbin, separate from /usr/sbin.
+if ( . /etc/os-release && [ "$ID" = sles ] ); then
+    sed -i 's|/usr/sbin/doca-hugepages|/sbin/doca-hugepages|' \
+        %{buildroot}/sbin/mlnx-bf-hugepages \
+        %{buildroot}/sbin/mlnx_bf_configure_ovs
+    sed -i 's|^ExecStart=/usr/sbin/mlnx-bf-hugepages$|ExecStart=/sbin/mlnx-bf-hugepages|' \
+        %{buildroot}/usr/lib/systemd/system/mlnx-bf-hugepages-ready.service
+fi
+%endif
+
 %if "%{_prefix}" != "/usr"
 	conf_env=/etc/profile.d/mlnx-tools.sh
 	install -d %{buildroot}/etc/profile.d
