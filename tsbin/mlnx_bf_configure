@@ -1232,8 +1232,12 @@ ovs_restart()
 }
 
 {
+# Wait for both the OVS systemd service (including ovs-vswitchd) and ovsdb-server
+# to be active before configuring or restarting OVS; restarting openvswitch.service
+# while ovs-vswitchd is still starting causes a dependency failure that leaves
+# openvswitch.service inactive.
 start_time=$(awk '{print $1}' /proc/uptime)
-while ! ($vsctl show > /dev/null 2>&1)
+while ! (systemctl is-active --quiet "$ovs_service" && $vsctl show > /dev/null 2>&1)
 do
 	elapsed=$(awk "BEGIN {printf \"%.0f\", $(awk '{print $1}' /proc/uptime) - $start_time}")
 	if [ $elapsed -gt $OVS_TIMEOUT ]; then
